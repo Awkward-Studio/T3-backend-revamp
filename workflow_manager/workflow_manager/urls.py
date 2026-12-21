@@ -45,6 +45,7 @@ urlpatterns = [
     path("api/", include("catalog.urls")),
     path("api/", include("vehicle_management.urls")),
     path("api/", include("media_store.urls")),
+    path("api/compat/whatsapp/", include("whatsapp_integration.urls")),
     path("api/compat/", include("workflow_manager.compat_urls")),
     path('api/schema/', SpectacularAPIView.as_view(), name='schema'),
     path('api/docs/', SpectacularSwaggerView.as_view(url_name='schema'), name='swagger-ui'),

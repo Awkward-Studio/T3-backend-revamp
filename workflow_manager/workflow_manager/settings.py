@@ -117,6 +117,7 @@ INSTALLED_APPS = [
     "catalog",
     "media_store",
     "auditlog",
+    "whatsapp_integration",
     "drf_spectacular",
 ]
 

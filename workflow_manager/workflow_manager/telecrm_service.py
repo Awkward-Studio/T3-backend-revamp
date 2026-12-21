@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 import re
@@ -9,10 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from django.db import transaction
 from django.utils import timezone
-
-from jobcards.models import TelecrmLeadSync
 
 from .caller_service import caller_car_records
 
@@ -253,68 +249,38 @@ def normalize_phone(value):
 
 def eligible_leads(days=90):
     cutoff = timezone.now() - timedelta(days=days)
-    leads_by_event = {}
+    leads = []
     invalid = 0
     for record in caller_car_records(cutoff):
         phone = normalize_phone(record["customer_phone"])
         if not phone:
             invalid += 1
             continue
-        event_key = (phone, record["car_number"], record["period_date"])
-        leads_by_event.setdefault(
-            event_key,
+        leads.append(
             {
+                "name": record["customer_name"] or phone,
                 "phone": phone,
-                "car_number": record["car_number"],
-                "period_date": record["period_date"],
-                "payload": {
-                    "name": record["customer_name"] or phone,
-                    "phone": phone,
-                },
             },
         )
-    return list(leads_by_event.values()), invalid
+    return leads, invalid
 
 
 def sync_eligible_leads(days=90, dry_run=False):
     leads, invalid = eligible_leads(days)
-    summary = {"eligible": len(leads), "queued": 0, "unchanged": 0, "failed": 0, "invalidPhone": invalid, "errors": []}
+    summary = {"eligible": len(leads), "queued": 0, "failed": 0, "invalidPhone": invalid, "errors": []}
     if dry_run:
         return summary
     cfg = _config()
-    for lead in leads:
-        serialized = json.dumps(lead["payload"], sort_keys=True, separators=(",", ":"))
-        fingerprint = hashlib.sha256(serialized.encode()).hexdigest()
-        with transaction.atomic():
-            record, _ = TelecrmLeadSync.objects.select_for_update().get_or_create(
-                phone=lead["phone"],
-                car_number=lead["car_number"],
-                period_date=lead["period_date"],
+    for payload in leads:
+        try:
+            response = _request(
+                f"{cfg['async_url']}/enterprise/{cfg['enterprise_id']}/autoupdatelead",
+                cfg["async_token"], "POST", {"fields": payload},
             )
-            if record.last_queued_at:
-                summary["unchanged"] += 1
-                continue
-            try:
-                response = _request(
-                    f"{cfg['async_url']}/enterprise/{cfg['enterprise_id']}/autoupdatelead",
-                    cfg["async_token"], "POST", {"fields": lead["payload"]},
-                )
-                if response.get("status") != "QUEUED":
-                    raise TelecrmError(f"Unexpected async response: {response}")
-                record.payload_hash = fingerprint
-                record.last_payload = lead["payload"]
-                record.last_queued_at = timezone.now()
-                record.last_error = ""
-                record.save()
-                summary["queued"] += 1
-            except TelecrmError as exc:
-                record.last_error = str(exc)
-                record.save()
-                summary["failed"] += 1
-                summary["errors"].append({
-                    "phone": lead["phone"],
-                    "carNumber": lead["car_number"],
-                    "periodDate": lead["period_date"].isoformat(),
-                    "error": str(exc),
-                })
+            if response.get("status") != "QUEUED":
+                raise TelecrmError(f"Unexpected async response: {response}")
+            summary["queued"] += 1
+        except TelecrmError as exc:
+            summary["failed"] += 1
+            summary["errors"].append({"phone": payload["phone"], "error": str(exc)})
     return summary

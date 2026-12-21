@@ -39,7 +39,9 @@ def caller_car_records(cutoff):
             fallback and not car.customer_name and not car.customer_phone
         )
         completed = latest_completed.get(key)
-        period_at = completed.post_delivery_completed_at if completed else car.created_at
+        if completed is None:
+            continue
+        period_at = completed.post_delivery_completed_at
         if period_at > cutoff:
             continue
         records.append(
