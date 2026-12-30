@@ -18,7 +18,7 @@ from catalog.models.vehicle_models_model import VehilceModel
 from catalog.serializers.insurers_serializers import InsuranceProviderSerializer
 from django.contrib.auth import authenticate, login, logout
 from django.core.paginator import Paginator
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import CharField, DecimalField, Q, Sum, Value
 from django.db.models.functions import Coalesce, Replace, Upper
 from django.shortcuts import get_object_or_404
@@ -27,7 +27,7 @@ from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiResponse, extend_schema, extend_schema_view
-from inventory.models import Product
+from inventory.models import InventoryMovement, Product
 from inventory.services import (
     StockError,
     consume_jobcard_inventory,
@@ -4810,4 +4810,166 @@ class CompatDriverAssignmentExpensesView(CompatAPIView):
         return Response(
             serialize_driver_expense(expense),
             status=status.HTTP_201_CREATED,
+        )
+class CompatJobCardReopenView(CompatAPIView):
+    def post(self, request, pk):
+        if not _compat_is_admin(request):
+            return Response(
+                {"error": "Only admins can reopen job cards."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        raw_target_status = request.data.get("targetStatus", 4)
+        try:
+            target_status = int(raw_target_status)
+        except (TypeError, ValueError):
+            return Response(
+                {"error": "targetStatus must be 0, 1, or 4."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if target_status not in (0, 1, 4):
+            return Response(
+                {"error": "targetStatus must be 0, 1, or 4."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        restore_inventory = bool(request.data.get("restoreInventory", True))
+        reason = str(request.data.get("reason") or "").strip()
+
+        workflow_by_status = {
+            0: JobCard.WorkflowStatus.JOB_CARD_CREATED,
+            1: JobCard.WorkflowStatus.CUSTOMER_APPROVED,
+            4: JobCard.WorkflowStatus.CUSTOMER_APPROVED,
+        }
+
+        restored_movements = []
+
+        with transaction.atomic():
+            jobcard = get_object_or_404(JobCard.objects.select_for_update(), pk=pk)
+            previous_status = jobcard.job_card_status
+            previous_workflow = jobcard.workflow_status
+            previous_consumed_at = jobcard.inventory_consumed_at
+
+            if restore_inventory and (
+                jobcard.inventory_consumed_at or jobcard.inventory_consumed_by_id
+            ):
+                movements = list(
+                    InventoryMovement.objects.select_for_update()
+                    .filter(job_card=jobcard)
+                    .order_by("created_at")
+                )
+                net_by_key = {}
+                sample_by_key = {}
+                for movement in movements:
+                    key = (movement.product_id, movement.current_part_id, movement.invoice_id)
+                    net_by_key[key] = net_by_key.get(key, 0) + movement.quantity_delta
+                    sample_by_key.setdefault(key, movement)
+
+                touched_invoice_ids = set()
+                for key, net_delta in net_by_key.items():
+                    if net_delta >= 0:
+                        continue
+                    restore_qty = abs(net_delta)
+                    sample = sample_by_key[key]
+                    product = Product.objects.select_for_update().get(pk=sample.product_id)
+                    before = product.quantity
+                    after = before + restore_qty
+                    product.quantity = after
+                    product.save(update_fields=["quantity", "updated_at"])
+                    note = f"Admin reopen #{jobcard.job_card_number}"
+                    if reason:
+                        note = f"{note}: {reason[:160]}"
+                    InventoryMovement.objects.create(
+                        product=product,
+                        job_card=jobcard,
+                        current_part=sample.current_part,
+                        invoice=sample.invoice,
+                        movement_type=InventoryMovement.ADJUSTMENT,
+                        quantity=restore_qty,
+                        quantity_delta=restore_qty,
+                        before_quantity=before,
+                        after_quantity=after,
+                        note=note,
+                    )
+                    if sample.invoice_id:
+                        touched_invoice_ids.add(sample.invoice_id)
+                    restored_movements.append(
+                        {
+                            "productName": product.name,
+                            "restoredQuantity": restore_qty,
+                            "beforeQuantity": before,
+                            "afterQuantity": after,
+                        }
+                    )
+
+                if jobcard.inventory_consumed_by_id:
+                    touched_invoice_ids.add(jobcard.inventory_consumed_by_id)
+                if touched_invoice_ids:
+                    Invoice.objects.filter(id__in=touched_invoice_ids).update(
+                        inventory_consumed_at=None,
+                        updated_at=timezone.now(),
+                    )
+
+                jobcard.inventory_consumed_at = None
+                jobcard.inventory_consumed_by = None
+
+            jobcard.job_card_status = target_status
+            jobcard.workflow_status = workflow_by_status[target_status]
+            jobcard.post_delivery_checklist = []
+            jobcard.post_delivery_images = []
+            jobcard.post_delivery_completed_at = None
+            jobcard.post_delivery_completed_by = None
+            jobcard.gate_pass_pdf = None
+            if target_status == 0:
+                jobcard.job_card_pdf = None
+                jobcard.send_to_parts_manager = False
+            jobcard.save()
+
+            if jobcard.temp_car_id and jobcard.temp_car.car_status != 1:
+                jobcard.temp_car.car_status = 1
+                jobcard.temp_car.save(update_fields=["car_status", "updated_at"])
+
+            changes = [
+                {
+                    "field": "jobCardStatus",
+                    "oldValue": previous_status,
+                    "newValue": jobcard.job_card_status,
+                },
+                {
+                    "field": "workflowStatus",
+                    "oldValue": previous_workflow,
+                    "newValue": jobcard.workflow_status,
+                },
+                {
+                    "field": "inventoryConsumedAt",
+                    "oldValue": _iso(previous_consumed_at),
+                    "newValue": _iso(jobcard.inventory_consumed_at),
+                },
+            ]
+            if restored_movements:
+                changes.append(
+                    {
+                        "field": "restoredInventoryCount",
+                        "oldValue": 0,
+                        "newValue": len(restored_movements),
+                    }
+                )
+            if reason:
+                changes.append(
+                    {
+                        "field": "reopenReason",
+                        "oldValue": "",
+                        "newValue": reason,
+                    }
+                )
+
+            log_history(request, jobcard.pk, "job_cards", "updated", changes)
+
+        return Response(
+            {
+                "jobCard": serialize_jobcard(jobcard),
+                "restoredMovements": restored_movements,
+            },
+            status=status.HTTP_200_OK,
         )

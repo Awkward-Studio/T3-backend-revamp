@@ -19,6 +19,7 @@ from .compat_views import (
     CompatInvoicesByJobCardView,
     CompatInvoicesView,
     CompatJobCardDetailView,
+    CompatJobCardReopenView,
     CompatJobCardSendApprovalView,
     CompatJobCardsView,
     CompatLabourDetailView,
@@ -84,6 +85,11 @@ urlpatterns = [
         "jobcards/<uuid:pk>/send-approval/",
         CompatJobCardSendApprovalView.as_view(),
         name="compat-jobcard-send-approval",
+    ),
+    path(
+        "jobcards/<uuid:pk>/reopen/",
+        CompatJobCardReopenView.as_view(),
+        name="compat-jobcard-reopen",
     ),
     path(
         "jobcards/<uuid:pk>/post-delivery-inspection/",
